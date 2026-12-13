@@ -1,52 +1,120 @@
-import os
-import re
-import sys
-import json
-import time
-import random
-import shutil
+import argparse
 import ctypes
+import json
+import os
+import random
+import re
+import shutil
+import socket
 import subprocess
+import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
+
 from playwright.sync_api import sync_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
-_cfg_path = BASE_DIR / "config.json"
 
-CFG = {}
-if _cfg_path.exists():
-    try:
-        CFG = json.loads(_cfg_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        raise ValueError(f"Errore di sintassi nel file config.json: {e}")
-else:
-    raise FileNotFoundError(
-        "File 'config.json' non trovato. Crea 'config.json' nella cartella del progetto e imposta 'url_armadio'."
-    )
 
-VINTED_URL = str(CFG.get("dominio_vinted") or "https://www.vinted.it").strip().rstrip("/")
-VINTED_HOST = urlparse(VINTED_URL).netloc or "www.vinted.it"
+def _parse_args():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--profilo", default=None)
+    args, _ = parser.parse_known_args()
+    nome = (args.profilo or os.environ.get("VINTED_PROFILE") or "default").strip() or "default"
+    return re.sub(r"[^A-Za-z0-9_-]", "_", nome)
 
-ARMADIO = str(CFG.get("url_armadio") or "").strip()
-if not ARMADIO or ARMADIO.rstrip("/").endswith("/member") or "TUO_ID" in ARMADIO:
-    raise ValueError(
-        "Imposta 'url_armadio' con l'URL completo del tuo profilo Vinted (es. https://www.vinted.it/member/12345678) in config.json."
-    )
 
-GIORNI = int(CFG.get("giorni_attesa_relist", 3))
+def _carica_config_e_profilo(profilo_nome):
+    cfg_path = BASE_DIR / "config.json"
+    if not cfg_path.exists():
+        cfg_path = BASE_DIR / "config.example.json"
 
-DATI_DIR = BASE_DIR / str(CFG.get("cartella_dati") or "dati_locali").strip()
-DATI_DIR.mkdir(parents=True, exist_ok=True)
+    cfg_base = {}
+    if cfg_path.exists():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg_base = raw
+        except Exception as e:
+            raise ValueError(f"Errore di sintassi nella configurazione: {e}")
 
-PROFILO = str(DATI_DIR / "chrome_vinted_profile")
-Path(PROFILO).mkdir(parents=True, exist_ok=True)
+    profili_cfg_path = BASE_DIR / "profili_config.json"
+    cfg_profili = {}
+    if profili_cfg_path.exists():
+        try:
+            raw_p = json.loads(profili_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_p, dict):
+                cfg_profili = raw_p
+        except Exception as e:
+            raise ValueError(f"Errore di sintassi in profili_config.json: {e}")
 
-ARCHIVIO_IMG = DATI_DIR / "archivio_foto"
-ARCHIVIO_IMG.mkdir(parents=True, exist_ok=True)
+    merged = {**cfg_base}
+    if isinstance(cfg_profili.get("default"), dict):
+        merged.update(cfg_profili["default"])
+    if isinstance(cfg_profili.get(profilo_nome), dict):
+        merged.update(cfg_profili[profilo_nome])
 
-DB_PATH = DATI_DIR / "annunci_db.json"
+    vinted_url = str(merged.get("dominio_vinted") or "https://www.vinted.it").strip().rstrip("/")
+    vinted_host = urlparse(vinted_url).netloc or "www.vinted.it"
+    armadio = str(merged.get("url_armadio") or "").strip()
+
+    if not armadio or armadio.rstrip("/").endswith("/member") or "TUO_ID" in armadio:
+        raise ValueError(
+            f"Imposta 'url_armadio' valido per il profilo '{profilo_nome}' (es. {vinted_url}/member/12345678)."
+        )
+
+    giorni = max(1, int(merged.get("giorni_attesa_relist", merged.get("giorni", 7))))
+    max_relist_ciclo = max(1, int(merged.get("max_relist_per_ciclo", 4)))
+    moltiplicatore = float(merged.get("moltiplicatore_prezzo", 1.0))
+    arrotonda = bool(merged.get("arrotonda_prezzo", False))
+    pacco = str(merged.get("pacco_forzato", merged.get("pacco_predefinito", "Piccola"))).strip() or "Piccola"
+
+    dati_root = BASE_DIR / str(merged.get("cartella_dati") or "dati_locali").strip()
+    dir_profilo = dati_root / "profili" / profilo_nome
+    dir_profilo.mkdir(parents=True, exist_ok=True)
+
+    browser_tag = (os.environ.get("VINTED_BROWSER") or "edge").strip().lower()
+    browser_tag = re.sub(r"[^a-z0-9_-]", "", browser_tag) or "edge"
+    profilo_chrome = dir_profilo / f"browser_profile_{browser_tag}"
+    profilo_chrome.mkdir(parents=True, exist_ok=True)
+
+    archivio_img = dir_profilo / "archivio_foto"
+    archivio_img.mkdir(parents=True, exist_ok=True)
+
+    db_path = dir_profilo / "annunci_db.json"
+
+    return {
+        "profilo": profilo_nome,
+        "vinted_url": vinted_url,
+        "vinted_host": vinted_host,
+        "armadio": armadio,
+        "giorni": giorni,
+        "max_relist_ciclo": max_relist_ciclo,
+        "moltiplicatore_prezzo": moltiplicatore,
+        "arrotonda_prezzo": arrotonda,
+        "pacco_forzato": pacco,
+        "dir_profilo": dir_profilo,
+        "profilo_chrome": str(profilo_chrome),
+        "archivio_img": archivio_img,
+        "db_path": db_path,
+    }
+
+
+CFG_ATTIVA = _carica_config_e_profilo(_parse_args())
+PROFILO_ATTIVO = CFG_ATTIVA["profilo"]
+VINTED_URL = CFG_ATTIVA["vinted_url"]
+VINTED_HOST = CFG_ATTIVA["vinted_host"]
+ARMADIO = CFG_ATTIVA["armadio"]
+GIORNI = CFG_ATTIVA["giorni"]
+MAX_RELIST_CICLO = CFG_ATTIVA["max_relist_ciclo"]
+MOLTIPLICATORE_PREZZO = CFG_ATTIVA["moltiplicatore_prezzo"]
+ARROTONDA_PREZZO = CFG_ATTIVA["arrotonda_prezzo"]
+PACCO_FORZATO = CFG_ATTIVA["pacco_forzato"]
+PROFILO = CFG_ATTIVA["profilo_chrome"]
+ARCHIVIO_IMG = CFG_ATTIVA["archivio_img"]
+DB_PATH = CFG_ATTIVA["db_path"]
 
 SEL = {
     "cat": "button[data-testid='category-select-dropdown-input'], button#category, button:has-text('Categoria')",
@@ -63,10 +131,164 @@ def log(msg):
     print(f"[{ts}] {msg}", flush=True)
 
 
-def pausa(min_s=1.0, max_s=2.5):
+def pausa(min_s=2.2, max_s=5.2):
     dur = random.uniform(min_s, max_s)
     log(f"Attendo {dur:.1f} secondi...")
     time.sleep(dur)
+
+
+def _attendi_dom_stabile(page, timeout_ms=7000):
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    except Exception:
+        pass
+    time.sleep(random.uniform(0.8, 1.6))
+
+
+def _valuta_js_sicura(page, script, arg=None, tentativi=3):
+    ultimo_err = None
+    for tent in range(1, tentativi + 1):
+        _attendi_dom_stabile(page, timeout_ms=6000)
+        try:
+            if arg is None:
+                return page.evaluate(script)
+            return page.evaluate(script, arg)
+        except Exception as e:
+            ultimo_err = e
+            msg = str(e).lower()
+            if "execution context was destroyed" in msg or "navigation" in msg or "target closed" in msg:
+                time.sleep(random.uniform(1.8, 3.2) * tent)
+                continue
+            raise
+    raise ultimo_err
+
+
+def _trova_porta_libera(porta_base=9222):
+    for p in range(porta_base, porta_base + 30):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    return porta_base
+
+
+def _finestra_sinistra_args():
+    if os.name != "nt":
+        return ["--window-position=0,0", "--window-size=960,1080"]
+    try:
+        user32 = ctypes.windll.user32
+        screen_w = int(user32.GetSystemMetrics(0))
+        screen_h = int(user32.GetSystemMetrics(1))
+        if screen_w > 0 and screen_h > 0:
+            w = max(600, screen_w // 2)
+            h = max(400, screen_h)
+            return ["--window-position=0,0", f"--window-size={w},{h}"]
+    except Exception:
+        pass
+    return ["--window-position=0,0", "--window-size=960,1080"]
+
+
+def _browser_installati():
+    trovati = {}
+
+    edge_cands = [
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for p in edge_cands:
+        if p and Path(p).exists():
+            trovati["edge"] = str(Path(p).resolve())
+            break
+
+    chrome_cands = [
+        shutil.which("chrome"),
+        shutil.which("chromium"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Chromium\Application\chrome.exe",
+    ]
+    for p in chrome_cands:
+        if p and Path(p).exists():
+            trovati["chrome"] = str(Path(p).resolve())
+            break
+
+    return trovati
+
+
+def _scegli_browser_disponibile():
+    disponibili = _browser_installati()
+    if not disponibili:
+        raise RuntimeError("Nessun browser compatibile (Microsoft Edge o Google Chrome) trovato su questo PC.")
+
+    env_b = (os.environ.get("VINTED_BROWSER") or "").strip().lower()
+    if env_b in disponibili:
+        return env_b, disponibili[env_b]
+
+    if len(disponibili) == 1:
+        chiave, _ = next(iter(disponibili.items()))
+        nome_b = "Microsoft Edge" if chiave == "edge" else "Google Chrome"
+        log(f"Rilevato un solo browser installato sul PC ({nome_b}): avvio automatico.")
+        return chiave, disponibili[chiave]
+
+    opzioni = []
+    if "edge" in disponibili:
+        opzioni.append(("edge", "Microsoft Edge"))
+    if "chrome" in disponibili:
+        opzioni.append(("chrome", "Google Chrome"))
+
+    sys.stdout.write("\nBrowser installati rilevati su questo PC:\n")
+    for idx, (_, etichetta) in enumerate(opzioni, start=1):
+        sys.stdout.write(f"  [{idx}] {etichetta}\n")
+    sys.stdout.write(f"Scegli browser (1-{len(opzioni)}, INVIO per {opzioni[0][1]}): ")
+    sys.stdout.flush()
+
+    try:
+        risposta = (sys.stdin.readline() or "").strip().lower()
+    except Exception:
+        risposta = ""
+
+    if risposta.isdigit():
+        scelta_idx = int(risposta) - 1
+        if 0 <= scelta_idx < len(opzioni):
+            chiave = opzioni[scelta_idx][0]
+            return chiave, disponibili[chiave]
+
+    for chiave, etichetta in opzioni:
+        if risposta and (risposta == chiave or risposta in etichetta.lower()):
+            return chiave, disponibili[chiave]
+
+    chiave_predef = opzioni[0][0]
+    return chiave_predef, disponibili[chiave_predef]
+
+
+def _avvia_chrome_nativo(porta, browser_scelto=None):
+    pos_args = _finestra_sinistra_args()
+    base_args = [
+        f"--remote-debugging-port={porta}",
+        f"--user-data-dir={PROFILO}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-blink-features=AutomationControlled",
+    ] + pos_args
+
+    disponibili = _browser_installati()
+    if not disponibili:
+        return False
+
+    ordine = []
+    if browser_scelto in disponibili:
+        ordine.append(disponibili[browser_scelto])
+    for _, exe in disponibili.items():
+        if exe not in ordine:
+            ordine.append(exe)
+
+    for exe in ordine:
+        try:
+            subprocess.Popen([exe] + base_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception:
+            continue
+    return False
 
 
 def get_id(url_o_chiave):
@@ -79,7 +301,7 @@ def get_id(url_o_chiave):
 
 def carica_db():
     if not DB_PATH.exists():
-        log("Database caricato: 0 annunci in memoria.")
+        log(f"[{PROFILO_ATTIVO}] Database caricato: 0 annunci in memoria.")
         return {}
     try:
         dati = json.loads(DB_PATH.read_text(encoding="utf-8"))
@@ -88,189 +310,417 @@ def carica_db():
     except Exception as e:
         log(f"[AVVISO DB] Impossibile leggere annunci_db.json ({e}), riparto da database vuoto.")
         dati = {}
-    log(f"Database caricato: {len(dati)} annunci in memoria.")
+    log(f"[{PROFILO_ATTIVO}] Database caricato: {len(dati)} annunci in memoria.")
     return dati
 
 
 def salva_db(db):
     DB_PATH.write_text(json.dumps(db, indent=2, ensure_ascii=False), encoding="utf-8")
 
-##################################################################################################################################################################################################################
-##################################################################################################################################################################################################################
-##################################################################################################################################################################################################################
 
-def vai_a(page, url):
+def _calcola_prezzo_profilo(prezzo_raw):
+    txt = str(prezzo_raw or "").replace("\xa0", " ").strip()
+    m = re.search(r"(\d+(?:[.,]\d{1,2})?)", txt)
+    if not m:
+        raise ValueError(f"Prezzo non valido o non rilevato: '{prezzo_raw}'")
+    val = float(m.group(1).replace(",", "."))
+    nuovo_val = max(1.0, val * MOLTIPLICATORE_PREZZO)
+    if ARROTONDA_PREZZO:
+        nuovo_val = float(round(nuovo_val))
+    return f"{nuovo_val:.2f}".replace(".", ",")
+
+
+
+
+
+def _pagina_richiede_login(url_str):
+    u = (url_str or "").lower()
+    return any(
+        k in u
+        for k in (
+            "login",
+            "signin",
+            "signup",
+            "register",
+            "oauth",
+            "facebook.com",
+            "fb.com",
+            "checkpoint",
+            "auth",
+        )
+    )
+
+
+def _pagina_ha_pulsanti_login(page):
+    try:
+        txt = (page.locator("body").inner_text(timeout=2000) or "").lower()
+        return any(
+            k in txt
+            for k in (
+                "accedi con facebook",
+                "accedi con google",
+                "hai già un account? accedi",
+                "hai gia' un account? accedi",
+                "registrati o accedi",
+            )
+        )
+    except Exception:
+        return False
+
+
+def vai_a(page, url, tentativi=3):
     log(f"Apro pagina: {url}")
-    for tentativo in range(3):
+    ultimo_err = None
+    for tent in range(1, tentativi + 1):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=35000)
-            time.sleep(1.2)
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            _attendi_dom_stabile(page, timeout_ms=7000)
             return
         except Exception as e:
-            if tentativo < 2:
-                log(f"[AVVISO NAVIGAZIONE] Tentativo {tentativo + 1} fallito ({e}), riprovo...")
-                time.sleep(2.0)
+            ultimo_err = e
+            err_txt = str(e).lower()
+            url_att = (page.url or "").split("?")[0].rstrip("/")
+            url_target = (url or "").split("?")[0].rstrip("/")
+            if ("err_aborted" in err_txt or "interrupted by another navigation" in err_txt) and url_att == url_target:
+                time.sleep(random.uniform(2.0, 3.5))
+                _attendi_dom_stabile(page, timeout_ms=6000)
+                return
+            if tent < tentativi:
+                log(f"Navigazione in assestamento (tentativo {tent}/{tentativi}), attendo...")
+                time.sleep(random.uniform(2.5, 4.5) * tent)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
             else:
-                log(f"[AVVISO NAVIGAZIONE] Impossibile completare caricamento {url}: {e}")
+                raise ultimo_err
 
 
 def _gestisci_errore_sistema_vinted(page):
     try:
-        txt = (page.locator("body").inner_text(timeout=1500) or "").lower()
+        txt = (page.locator("body").inner_text(timeout=1800) or "").lower()
     except Exception:
         return
     if "qualcosa è andato storto" in txt or "something went wrong" in txt:
         btn = page.locator("button:has-text('Riprova'):visible, button:has-text('Retry'):visible").first
         try:
-            if btn.is_visible(timeout=1000):
+            if btn.is_visible(timeout=1200):
                 btn.click(force=True)
-                pausa(2.0, 3.0)
+                pausa(2.5, 4.0)
         except Exception:
             pass
 
 
-def _parsa_eta_testo(testo_pagina, iso_diretta=None):
-    if iso_diretta:
-        try:
-            dt_dir = datetime.fromisoformat(str(iso_diretta).replace("Z", "+00:00"))
-            return dt_dir.astimezone().replace(tzinfo=None).isoformat()
-        except Exception:
-            pass
-
-    t = (testo_pagina or "").lower()
-    if not t.strip():
+def _parsa_eta_testo(testo):
+    oggi = datetime.now()
+    t = re.sub(r"\s+", " ", (testo or "").lower()).strip()
+    if not t:
         return None
 
-    m_min = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+minut[oi]\s+fa", t)
+    m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}:\d{2})?)\b", t)
+    if m_iso:
+        try:
+            dt = datetime.fromisoformat(m_iso.group(1).replace(" ", "T"))
+            if dt <= oggi + timedelta(days=1):
+                return dt.isoformat()
+        except Exception:
+            pass
+
+    if re.search(r"\b(oggi|adesso|pochi secondi fa|pochi istanti fa|just now|today)\b", t):
+        return oggi.isoformat()
+
+    if re.search(r"\b(ieri|yesterday)\b", t):
+        return (oggi - timedelta(days=1)).isoformat()
+
+    m_min = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(\d+)\s*(?:minut[oi]|min|minutes?)\s+fa\b", t)
     if m_min:
-        return (datetime.now() - timedelta(minutes=int(m_min.group(1)))).isoformat()
+        return (oggi - timedelta(minutes=int(m_min.group(1)))).isoformat()
 
-    if (
-        "pochi secondi fa" in t
-        or "appena caricat" in t
-        or re.search(r"\bcaricat[oa]\s+ora\b", t)
-        or re.search(r"\bcaricat[oa]\s+oggi\b", t)
-    ):
-        return datetime.now().isoformat()
-
-    m_ore = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+or[ae]\s+fa", t)
+    m_ore = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(?:un'|una\s+)?(\d+)?\s*(?:or[ae]|hour[s]?)\s+fa\b", t)
     if m_ore:
-        return (datetime.now() - timedelta(hours=int(m_ore.group(1)))).isoformat()
+        ore = int(m_ore.group(1)) if m_ore.group(1) else 1
+        return (oggi - timedelta(hours=ore)).isoformat()
 
-    if re.search(r"(?:caricat[oa]|aggiornat[oa])\s+un['’]?\s*ora\s+fa", t):
-        return (datetime.now() - timedelta(hours=1)).isoformat()
+    m_gg = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(\d+)\s*(?:giorn[oi]|day[s]?)\s+fa\b", t)
+    if m_gg:
+        return (oggi - timedelta(days=int(m_gg.group(1)))).isoformat()
 
-    m_giorni = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+giorn[oi]\s+fa", t)
-    if m_giorni:
-        return (datetime.now() - timedelta(days=int(m_giorni.group(1)))).isoformat()
-
-    if re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(?:un|1)\s+giorno\s+fa", t) or re.search(r"\bieri\b", t):
-        return (datetime.now() - timedelta(days=1)).isoformat()
-
-    m_sett = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+settiman[ae]\s+fa", t)
+    m_sett = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(?:una?\s+)?(\d+)?\s*(?:settiman[ae]|week[s]?)\s+fa\b", t)
     if m_sett:
-        return (datetime.now() - timedelta(weeks=int(m_sett.group(1)))).isoformat()
+        sett = int(m_sett.group(1)) if m_sett.group(1) else 1
+        return (oggi - timedelta(weeks=sett)).isoformat()
 
-    if re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(?:una|1)\s+settimana\s+fa", t):
-        return (datetime.now() - timedelta(days=7)).isoformat()
-
-    m_mesi = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+mes[ei]\s+fa", t)
+    m_mesi = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(?:un\s+|un'|uno\s+)?(\d+)?\s*(?:mes[ei]|month[s]?)\s+fa\b", t)
     if m_mesi:
-        return (datetime.now() - timedelta(days=30 * int(m_mesi.group(1)))).isoformat()
+        mesi = int(m_mesi.group(1)) if m_mesi.group(1) else 1
+        return (oggi - timedelta(days=mesi * 30)).isoformat()
 
-    if re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(?:un|1)\s+mese\s+fa", t):
-        return (datetime.now() - timedelta(days=30)).isoformat()
-
-    m_anni = re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(\d+)\s+ann[oi]\s+fa", t)
+    m_anni = re.search(r"\b(?:caricato\s+|aggiornato\s+)?(?:un\s+|un'|uno\s+)?(\d+)?\s*(?:ann[oi]|year[s]?)\s+fa\b", t)
     if m_anni:
-        return (datetime.now() - timedelta(days=365 * int(m_anni.group(1)))).isoformat()
-
-    if re.search(r"(?:caricat[oa]|aggiornat[oa])\s+(?:un|1)\s+anno\s+fa", t):
-        return (datetime.now() - timedelta(days=365)).isoformat()
+        anni = int(m_anni.group(1)) if m_anni.group(1) else 1
+        return (oggi - timedelta(days=anni * 365)).isoformat()
 
     return None
 
 
+def estrai_data_reale(page):
+    try:
+        dt_attrs = _valuta_js_sicura(
+            page,
+            """() => {
+                const out = [];
+                for (const el of document.querySelectorAll("time[datetime], [data-testid*='upload'], [data-testid*='time'], [data-testid*='date'], meta[property*='published'], meta[name*='date']")) {
+                    const dt = el.getAttribute("datetime") || el.getAttribute("content") || "";
+                    const txt = (el.innerText || el.textContent || "").trim();
+                    if (dt) out.push(dt);
+                    if (txt) out.push(txt);
+                }
+                return out.slice(0, 30);
+            }""",
+        )
+        for cand in dt_attrs or []:
+            parsed = _parsa_eta_testo(cand)
+            if parsed:
+                return parsed
+    except Exception:
+        pass
+
+    try:
+        testo = page.locator("body").inner_text(timeout=3500) or ""
+        for riga in testo.splitlines():
+            low = riga.lower()
+            if any(k in low for k in ("caricato", "aggiornato", "fa", "oggi", "ieri", "minuti", "ore", "giorn", "settiman", "mes", "ann")):
+                parsed = _parsa_eta_testo(riga)
+                if parsed:
+                    return parsed
+        return _parsa_eta_testo(testo)
+    except Exception:
+        return None
+
+
+def _raccogli_url_foto_da_pagina(page):
+    _attendi_dom_stabile(page, timeout_ms=7000)
+    try:
+        _valuta_js_sicura(
+            page,
+            """() => {
+                window.scrollBy({ top: Math.floor(window.innerHeight * 0.45), behavior: "instant" });
+            }""",
+        )
+        time.sleep(random.uniform(0.7, 1.2))
+        _valuta_js_sicura(page, "() => { window.scrollTo({ top: 0, behavior: 'instant' }); }")
+        time.sleep(random.uniform(0.5, 0.9))
+    except Exception:
+        pass
+
+    return (
+        _valuta_js_sicura(
+            page,
+            """() => {
+                const urls = [];
+                const escluse = [
+                    "avatar", "icon", "logo", "badge", "sprite", "placeholder",
+                    "banner", "promo", "user", "member", "seller", "profile", "favicon"
+                ];
+                const areeEscluse = "header, footer, nav, aside, [data-testid*='similar'], [data-testid*='recommend'], [data-testid*='seller'], [data-testid*='user'], [class*='carousel']";
+                const contenitori = [
+                    "[data-testid*='item-photo'] img",
+                    "[data-testid*='item-photos'] img",
+                    "[data-testid*='photo'] img",
+                    "[class*='item-photo'] img",
+                    "[class*='item-photos'] img",
+                    "picture img",
+                    "main img"
+                ];
+
+                const aggiungiUrl = (raw) => {
+                    if (!raw || typeof raw !== "string") return;
+                    const pulito = raw.trim();
+                    if (!pulito.startsWith("http")) return;
+                    if (pulito.startsWith("data:") || pulito.startsWith("blob:")) return;
+                    const low = pulito.toLowerCase();
+                    if (escluse.some(p => low.includes(p))) return;
+                    if (!urls.includes(pulito)) urls.push(pulito);
+                };
+
+                for (const sel of contenitori) {
+                    for (const img of document.querySelectorAll(sel)) {
+                        if (img.closest(areeEscluse)) continue;
+                        const style = window.getComputedStyle(img);
+                        if (style.display === "none" || style.visibility === "hidden") continue;
+                        const w = img.naturalWidth || img.width || 0;
+                        const h = img.naturalHeight || img.height || 0;
+                        if (w > 0 && h > 0 && Math.max(w, h) < 120) continue;
+
+                        aggiungiUrl(img.currentSrc);
+                        aggiungiUrl(img.getAttribute("src"));
+                        aggiungiUrl(img.getAttribute("data-src"));
+
+                        const srcset = img.getAttribute("srcset") || img.getAttribute("data-srcset") || "";
+                        if (srcset) {
+                            const parti = srcset.split(",").map(x => x.trim().split(" ")[0]).filter(Boolean);
+                            if (parti.length) aggiungiUrl(parti[parti.length - 1]);
+                        }
+                    }
+                }
+                return urls;
+            }""",
+        )
+        or []
+    )
+
+
 def _scarica_immagini_articolo(page, item_id, img_urls):
+    import base64
+
     cartella = ARCHIVIO_IMG / str(item_id)
     cartella.mkdir(parents=True, exist_ok=True)
 
     esistenti = sorted(
-        p for p in cartella.iterdir()
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+        p
+        for p in cartella.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+        and p.stat().st_size > 1024
     )
     if esistenti:
         log(f"Foto gia' presenti in locale per ID {item_id} ({len(esistenti)} file).")
         return [str(p.resolve()) for p in esistenti]
 
     salvate = []
-    for idx, img_u in enumerate(img_urls or [], start=1):
+    headers_req = {"Referer": page.url or f"{VINTED_URL}/"}
+    for idx, img_u in enumerate((img_urls or [])[:12], start=1):
         if not img_u:
             continue
+        data = None
+
+        # 1. Tentativo tramite fetch diretto nel contesto browser (mantiene cookie e sessione CDN)
         try:
-            resp = page.request.get(img_u, timeout=20000)
-            if resp.ok:
-                data = resp.body()
-                if data and len(data) > 2000:
-                    dest = cartella / f"foto_{idx:02d}.jpg"
-                    dest.write_bytes(data)
-                    salvate.append(str(dest.resolve()))
-        except Exception as e:
-            log(f"[AVVISO FOTO] Download foto {idx} fallito per ID {item_id}: {e}")
+            b64_data = _valuta_js_sicura(
+                page,
+                """async (u) => {
+                    try {
+                        const r = await fetch(u, { credentials: "include" });
+                        if (!r.ok) return null;
+                        const buf = await r.arrayBuffer();
+                        if (!buf || buf.byteLength <= 1024) return null;
+                        const bytes = new Uint8Array(buf);
+                        let bin = "";
+                        const chunk = 0x8000;
+                        for (let i = 0; i < bytes.length; i += chunk) {
+                            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                        }
+                        return btoa(bin);
+                    } catch (_) {
+                        return null;
+                    }
+                }""",
+                img_u,
+            )
+            if b64_data:
+                corrente = base64.b64decode(b64_data)
+                if corrente and len(corrente) > 1024:
+                    data = corrente
+        except Exception:
+            pass
+
+        # 2. Tentativo tramite fetch anonimo (senza credentials, utile su CDN con CORS aperto)
+        if not data:
+            try:
+                b64_anon = _valuta_js_sicura(
+                    page,
+                    """async (u) => {
+                        try {
+                            const r = await fetch(u);
+                            if (!r.ok) return null;
+                            const buf = await r.arrayBuffer();
+                            if (!buf || buf.byteLength <= 1024) return null;
+                            const bytes = new Uint8Array(buf);
+                            let bin = "";
+                            const chunk = 0x8000;
+                            for (let i = 0; i < bytes.length; i += chunk) {
+                                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                            }
+                            return btoa(bin);
+                        } catch (_) {
+                            return null;
+                        }
+                    }""",
+                    img_u,
+                )
+                if b64_anon:
+                    corrente = base64.b64decode(b64_anon)
+                    if corrente and len(corrente) > 1024:
+                        data = corrente
+            except Exception:
+                pass
+
+        # 3. Fallback tramite Playwright request API
+        if not data:
+            for client in (getattr(page.context, "request", None), getattr(page, "request", None)):
+                if client is None:
+                    continue
+                try:
+                    resp = client.get(img_u, headers=headers_req, timeout=20000)
+                    if resp.ok:
+                        corrente = resp.body()
+                        if corrente and len(corrente) > 1024:
+                            data = corrente
+                            break
+                except Exception:
+                    continue
+
+        if data:
+            dest = cartella / f"foto_{idx:02d}.jpg"
+            dest.write_bytes(data)
+            salvate.append(str(dest.resolve()))
+            time.sleep(random.uniform(0.3, 0.7))
+        else:
+            log(f"[AVVISO FOTO] Download foto {idx} fallito per ID {item_id}.")
 
     log(f"Scaricate {len(salvate)} foto in locale per ID {item_id}.")
     return salvate
 
 
-def _titolo_valido(val):
-    t = (val or "").strip()
-    if not t:
-        return False
-    low = t.lower()
-    vietati = {
-        "verifica le informazioni",
-        "modifica annuncio",
-        "vendi un articolo",
-        "vinted",
-        "catalog",
-        "catalogo",
-        "carica",
-        "pubblica",
-    }
-    if low in vietati or low.startswith("verifica le informazioni"):
-        return False
-    return True
-
-
-def estrai_dati(page, url, leggi_edit=True):
+def estrai_dati_base(page, url, leggi_edit=True):
     item_id = get_id(url)
     log(f"Leggo i dati dell'annuncio: {url}")
     vai_a(page, url)
-    pausa(2.5, 4.0)
+    pausa(2.6, 4.5)
     _gestisci_errore_sistema_vinted(page)
 
+    if _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
+        raise RuntimeError(
+            f"Avviso login: reindirizzato alla pagina di login durante la lettura di ID {item_id} ({url}) -> URL attuale: {page.url}"
+        )
+
     try:
-        page.wait_for_load_state("domcontentloaded", timeout=15000)
+        testo_pagina = (page.locator("body").inner_text(timeout=3500) or "").lower()
     except Exception:
-        pass
+        testo_pagina = ""
 
-    info_dom = {}
-    for _ in range(5):
-        try:
-            info_dom = page.evaluate("""() => {
+    if any(
+        k in testo_pagina
+        for k in (
+            "questa pagina non esiste",
+            "questo articolo è stato eliminato",
+            "questo articolo non è più disponibile",
+            "articolo venduto",
+        )
+    ):
+        return {"venduto": True, "item_id": item_id, "immagini": []}
+
+    info_dom = (
+        _valuta_js_sicura(
+            page,
+            """() => {
                 const bodyTxt = (document.body.innerText || "");
-                const lowBody = bodyTxt.toLowerCase();
-                const venduto = lowBody.includes("venduto") && (
-                    !!document.querySelector("[data-testid*='sold'], [class*='sold']") ||
-                    /\\bvenduto\\b/i.test(bodyTxt.slice(0, 1200))
-                );
-
                 let titolo = "";
-                const h1 = document.querySelector("[data-testid='item-title'], h1");
+                const h1 = document.querySelector("h1[data-testid='item-title'], [data-testid='item-title'], h1");
                 if (h1) titolo = (h1.innerText || "").trim();
                 if (!titolo) {
                     const ogTitle = document.querySelector("meta[property='og:title']");
-                    if (ogTitle) titolo = (ogTitle.getAttribute("content") || "").split("|")[0].trim();
+                    if (ogTitle) titolo = (ogTitle.getAttribute("content") || "").split("|")[0].split("-")[0].trim();
                 }
 
                 let descrizione = "";
@@ -278,23 +728,15 @@ def estrai_dati(page, url, leggi_edit=True):
                 if (descEl) descrizione = (descEl.innerText || "").trim();
 
                 let prezzo = "";
-                const priceEl = document.querySelector("[data-testid='item-price'], [itemprop='price']");
+                const priceEl = document.querySelector("[data-testid='item-price'], [itemprop='price'], .item-price");
                 if (priceEl) {
-                    const rawP = (priceEl.getAttribute("content") || priceEl.innerText || "").trim();
-                    const mP = rawP.match(/(\\d+[.,]\\d{2}|\\d+)/);
+                    const rawP = (priceEl.getAttribute("content") || priceEl.innerText || "").replace(/\\u00a0/g, " ").trim();
+                    const mP = rawP.match(/(\\d+(?:[.,]\\d{1,2})?)/);
                     if (mP) prezzo = mP[1].replace(".", ",");
                 }
                 if (!prezzo) {
                     const mBodyP = bodyTxt.match(/(\\d+[.,]\\d{2})\\s*€/);
                     if (mBodyP) prezzo = mBodyP[1].replace(".", ",");
-                }
-
-                let dataIso = "";
-                const timeEl = document.querySelector("time[datetime]");
-                if (timeEl) dataIso = (timeEl.getAttribute("datetime") || "").trim();
-                if (!dataIso) {
-                    const metaDate = document.querySelector("meta[property='article:published_time'], meta[itemprop='datePublished']");
-                    if (metaDate) dataIso = (metaDate.getAttribute("content") || "").trim();
                 }
 
                 const categorie = [];
@@ -318,107 +760,101 @@ def estrai_dati(page, url, leggi_edit=True):
                     if ((k === "colore" || k === "colori") && !dettagli.color) dettagli.color = v;
                 }
 
-                const imgUrls = [];
-                for (const img of document.querySelectorAll("img")) {
-                    const src = img.getAttribute("src") || img.getAttribute("data-src") || "";
-                    if (!src || !src.startsWith("http")) continue;
-                    if (src.includes("vinted.net") && (src.includes("/f800/") || src.includes("/f1024/") || src.includes("/items/") || img.naturalWidth >= 250)) {
-                        const cleanSrc = src.split("?")[0];
-                        if (!imgUrls.includes(cleanSrc)) imgUrls.push(cleanSrc);
-                    }
-                }
+                return { titolo, descrizione, prezzo, categorie, dettagli };
+            }""",
+        )
+        or {}
+    )
 
-                return { venduto, titolo, descrizione, prezzo, dataIso, categorie, dettagli, imgUrls, bodyTxt };
-            }""")
-            break
-        except Exception as e:
-            if "execution context was destroyed" in str(e).lower() or "navigation" in str(e).lower():
-                time.sleep(1.2)
-                continue
-            raise
-
-    if info_dom.get("venduto"):
-        log(f"ID {item_id} risulta VENDUTO: salto.")
-        return {"venduto": True}
-
+    frasi_ui_vietate = ("verifica le informazioni", "modifica annuncio", "vinted", "accedi", "registrati")
     titolo = (info_dom.get("titolo") or "").strip()
-    if not _titolo_valido(titolo):
+    if any(w in titolo.lower() for w in frasi_ui_vietate):
         titolo = ""
 
     prezzo = (info_dom.get("prezzo") or "").strip()
     descrizione = (info_dom.get("descrizione") or "").strip()
     categorie = info_dom.get("categorie") or []
     dettagli = info_dom.get("dettagli") or {}
-    img_urls = info_dom.get("imgUrls") or []
-    data_ins = _parsa_eta_testo(info_dom.get("bodyTxt") or "", iso_diretta=info_dom.get("dataIso"))
 
-    if leggi_edit and (not _titolo_valido(titolo) or not prezzo or not descrizione or not categorie or not dettagli.get("size") or not dettagli.get("brand")):
+    data_reale = estrai_data_reale(page)
+    if not data_reale:
+        raise RuntimeError(f"Avviso data: data di caricamento reale non trovata per ID {item_id}; salto l'articolo.")
+
+    img_urls = _raccogli_url_foto_da_pagina(page)
+    dati_essenziali_completi = bool(titolo and len(titolo) >= 2 and prezzo and img_urls)
+
+    if leggi_edit and not dati_essenziali_completi:
         try:
             edit_url = f"{VINTED_URL}/items/{item_id}/edit"
             vai_a(page, edit_url)
-            try:
-                page.wait_for_selector("input[name='title'], #title, input[data-testid='title-input']", timeout=12000)
-            except Exception:
-                pass
-            pausa(2.0, 3.0)
+            if _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
+                log(f"[INFO EDIT] /edit ha richiesto login per ID {item_id}; mantengo i dati letti sulla pagina pubblica.")
+            else:
+                pausa(2.4, 4.0)
+                edit_info = (
+                    _valuta_js_sicura(
+                        page,
+                        """() => {
+                            const tEl = document.querySelector("input[name='title'], #title");
+                            const dEl = document.querySelector("textarea[name='description'], #description");
+                            const pEl = document.querySelector("input[name='price'], #price");
+                            const cEl = document.querySelector("button[data-testid='category-select-dropdown-input'], button#category");
+                            const bEl = document.querySelector("button[data-testid='brand-select-dropdown-input'], input[data-testid='brand-select-dropdown-input'], button#brand");
+                            const sEl = document.querySelector("button[data-testid='size-select-dropdown-input'], button#size");
 
-            edit_info = {}
-            for _ in range(5):
-                edit_info = page.evaluate("""() => {
-                    const tEl = document.querySelector("input[name='title'], #title, input[data-testid='title-input']");
-                    const dEl = document.querySelector("textarea[name='description'], #description, textarea[data-testid='description-input']");
-                    const pEl = document.querySelector("input[name='price'], #price, input[data-testid='price-input']");
-                    const cEl = document.querySelector("button[data-testid='category-select-dropdown-input'], button#category");
-                    const bEl = document.querySelector("button[data-testid='brand-select-dropdown-input'], input[data-testid='brand-select-dropdown-input'], button#brand");
-                    const sEl = document.querySelector("button[data-testid='size-select-dropdown-input'], button#size");
+                            const txtClean = (el) => {
+                                if (!el) return "";
+                                const v = (el.value || el.innerText || "").trim();
+                                if (!v || v.toLowerCase().includes("seleziona")) return "";
+                                const lines = v.split("\\n").map(x => x.trim()).filter(Boolean);
+                                return lines.length > 1 ? lines[lines.length - 1] : lines[0];
+                            };
 
-                    const txtClean = (el) => {
-                        if (!el) return "";
-                        const v = (el.value || el.innerText || "").trim();
-                        if (!v || v.toLowerCase().includes("seleziona")) return "";
-                        const lines = v.split("\\n").map(x => x.trim()).filter(Boolean);
-                        return lines.length > 1 ? lines[lines.length - 1] : lines[0];
-                    };
+                            return {
+                                titolo: tEl ? (tEl.value || "").trim() : "",
+                                descrizione: dEl ? (dEl.value || "").trim() : "",
+                                prezzo: pEl ? (pEl.value || "").trim().replace(".", ",") : "",
+                                categoria: txtClean(cEl),
+                                brand: txtClean(bEl),
+                                taglia: txtClean(sEl),
+                            };
+                        }""",
+                    )
+                    or {}
+                )
+                if edit_info.get("titolo") and not titolo and not any(w in edit_info["titolo"].lower() for w in frasi_ui_vietate):
+                    titolo = edit_info["titolo"]
+                if edit_info.get("descrizione") and not descrizione:
+                    descrizione = edit_info["descrizione"]
+                if edit_info.get("prezzo") and not prezzo:
+                    prezzo = edit_info["prezzo"]
+                if edit_info.get("categoria") and edit_info["categoria"].lower() != "categoria":
+                    categorie = [c.strip() for c in re.split(r"[›>/]", edit_info["categoria"]) if c.strip()]
+                if edit_info.get("brand") and edit_info["brand"].lower() != "brand":
+                    dettagli["brand"] = edit_info["brand"]
+                if edit_info.get("taglia") and edit_info["taglia"].lower() != "taglia":
+                    dettagli["size"] = edit_info["taglia"]
 
-                    return {
-                        titolo: tEl ? (tEl.value || "").trim() : "",
-                        descrizione: dEl ? (dEl.value || "").trim() : "",
-                        prezzo: pEl ? (pEl.value || "").trim().replace(".", ",") : "",
-                        categoria: txtClean(cEl),
-                        brand: txtClean(bEl),
-                        taglia: txtClean(sEl),
-                    };
-                }""")
-                if (edit_info.get("titolo") or "").strip():
-                    break
-                time.sleep(1.0)
-
-            if _titolo_valido(edit_info.get("titolo")):
-                titolo = edit_info["titolo"].strip()
-            if edit_info.get("descrizione") and not descrizione:
-                descrizione = edit_info["descrizione"].strip()
-            if edit_info.get("prezzo") and not prezzo:
-                prezzo = edit_info["prezzo"].strip()
-            if edit_info.get("categoria") and edit_info["categoria"].lower() != "categoria":
-                categorie = [c.strip() for c in re.split(r"[›>/]", edit_info["categoria"]) if c.strip()]
-            if edit_info.get("brand") and edit_info["brand"].lower() != "brand":
-                dettagli["brand"] = edit_info["brand"].strip()
-            if edit_info.get("taglia") and edit_info["taglia"].lower() != "taglia":
-                dettagli["size"] = edit_info["taglia"].strip()
+                if not img_urls:
+                    img_urls = _raccogli_url_foto_da_pagina(page)
         except Exception as e:
-            raise RuntimeError(f"Avviso edit: impossibile leggere pagina modifica per ID {item_id} ({e})")
+            if not (titolo and len(titolo) >= 2 and prezzo and img_urls):
+                raise RuntimeError(f"Avviso edit: impossibile leggere pagina modifica per ID {item_id} ({e}); salto l'articolo.")
+            log(f"[INFO EDIT] /edit non accessibile per ID {item_id} ({e}), proseguo con dati pubblici.")
 
-    if not data_ins:
-        raise RuntimeError(f"Avviso data: data di caricamento reale non trovata per ID {item_id}; salto l'articolo senza procedere.")
+    if not titolo or len(titolo) < 2:
+        raise RuntimeError(f"Avviso titolo: titolo reale non rilevabile per l'annuncio ID {item_id}; salto l'articolo.")
 
     if not prezzo:
-        prezzo = "2,00"
+        raise RuntimeError(f"Avviso prezzo: prezzo reale non rilevabile per l'annuncio ID {item_id}; salto l'articolo.")
 
     log(f"Titolo letto: '{titolo}'")
     log(f"Prezzo letto: {prezzo} euro")
-    log(f"Data caricamento reale rilevata: {data_ins}")
+    log(f"Data caricamento reale rilevata: {data_reale}")
 
     immagini = _scarica_immagini_articolo(page, item_id, img_urls)
+    if not immagini:
+        raise RuntimeError(f"Avviso foto: nessuna foto valida scaricata per ID {item_id}; salto l'articolo.")
 
     return {
         "venduto": False,
@@ -426,10 +862,12 @@ def estrai_dati(page, url, leggi_edit=True):
         "titolo": titolo,
         "descrizione": descrizione,
         "prezzo": prezzo,
+        "prezzo_calcolato": _calcola_prezzo_profilo(prezzo),
         "categorie": categorie,
         "dettagli": dettagli,
+        "data_inserimento": data_reale,
         "immagini": immagini,
-        "data_inserimento": data_ins,
+        "url": url,
     }
 
 
@@ -437,83 +875,42 @@ def elimina_annuncio(page, url):
     item_id = get_id(url)
     log(f"Elimino il vecchio annuncio ID {item_id} ({url})...")
     vai_a(page, url)
-    pausa(2.0, 3.5)
+    pausa(2.4, 4.0)
 
-    selettori_elimina = [
-        "button[data-testid='item-delete-button']:visible",
-        "button:has-text('Elimina'):visible",
-        "a:has-text('Elimina'):visible",
-        "[role='button']:has-text('Elimina'):visible",
-    ]
+    if _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
+        raise RuntimeError(f"Avviso login: reindirizzato alla pagina di login prima di eliminare ID {item_id} ({page.url}).")
 
-    cliccato = False
-    for sel in selettori_elimina:
-        try:
-            btn = page.locator(sel).first
-            if btn.is_visible(timeout=1500):
-                btn.scroll_into_view_if_needed(timeout=2000)
-                btn.click(force=True)
-                cliccato = True
-                pausa(1.2, 2.0)
-                break
-        except Exception:
-            continue
+    btn_cancella = page.locator(
+        "button:has-text('Cancella'):visible, button:has-text('Elimina'):visible, [data-testid='item-delete-button']:visible"
+    ).first
+    if not btn_cancella.is_visible(timeout=2000):
+        raise RuntimeError(f"Avviso eliminazione: pulsante Cancella/Elimina non trovato per ID {item_id}.")
 
-    if not cliccato:
-        log(f"[AVVISO ELIMINAZIONE] Pulsante 'Elimina' non trovato su {url}.")
-        return False
+    btn_cancella.scroll_into_view_if_needed(timeout=2000)
+    time.sleep(random.uniform(0.3, 0.7))
+    btn_cancella.click(force=True)
+    pausa(1.8, 3.0)
 
-    selettori_conferma = [
-        "[role='dialog'] button:has-text('Elimina'):visible",
-        "[role='dialog'] button:has-text('Conferma'):visible",
-        "button[data-testid='confirm-delete-button']:visible",
-        "button:has-text('Conferma eliminazione'):visible",
-    ]
-    for sel_c in selettori_conferma:
-        try:
-            btn_c = page.locator(sel_c).first
-            if btn_c.is_visible(timeout=2000):
-                btn_c.click(force=True)
-                pausa(2.0, 3.0)
-                log(f"Vecchio annuncio ID {item_id} cancellato con successo.")
-                return True
-        except Exception:
-            continue
+    btn_conferma = page.locator(
+        "[role='dialog'] button:has-text('Cancella'):visible, [role='dialog'] button:has-text('Elimina'):visible, [role='dialog'] button:has-text('Conferma'):visible, [data-testid='item-delete-confirm-button']:visible"
+    ).first
+    if not btn_conferma.is_visible(timeout=2500):
+        raise RuntimeError(f"Avviso eliminazione: conferma cancellazione non trovata per ID {item_id}.")
 
-    log(f"[AVVISO ELIMINAZIONE] Conferma eliminazione non trovata per ID {item_id}.")
-    return False
-    
-##################################################################################################################################################################################################################
-##################################################################################################################################################################################################################
-##################################################################################################################################################################################################################
-
-def _pagina_richiede_login(url_str):
-    u = (url_str or "").lower()
-    return any(k in u for k in (
-        "login", "signin", "signup", "register", "oauth",
-        "facebook.com", "fb.com", "checkpoint", "auth"
-    ))
+    btn_conferma.click(force=True)
+    pausa(3.0, 4.8)
+    log(f"Vecchio annuncio ID {item_id} cancellato con successo.")
 
 
-def _pagina_ha_pulsanti_login(page):
-    try:
-        txt = (page.locator("body").inner_text(timeout=2000) or "").lower()
-        return (
-            "accedi con facebook" in txt
-            or "accedi con google" in txt
-            or "hai già un account? accedi" in txt
-            or "hai gia' un account? accedi" in txt
-        )
-    except Exception:
-        return False
+
 
 
 def check_login(ctx):
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    log("Verifico se la sessione Vinted e' gia' attiva sul profilo...")
     profile_url = ARMADIO.strip() if ARMADIO else f"{VINTED_URL}/"
+    log(f"Verifico se la sessione Vinted e' gia' attiva sul profilo ({profile_url})...")
     vai_a(page, profile_url)
-    time.sleep(3.0)
+    pausa(2.5, 4.0)
 
     pagine_aperte = list(ctx.pages)
     serve_login = (
@@ -523,12 +920,12 @@ def check_login(ctx):
     )
 
     if serve_login:
-        log("PAUSA LOGIN: completa l'accesso su Vinted (anche tramite Facebook) nella finestra di Chrome.")
+        log("PAUSA LOGIN: completa l'accesso su Vinted (anche tramite Facebook) nella finestra del browser.")
         log("Non c'e' alcun limite di tempo: procedero' solo quando premi INVIO.")
         sys.stdout.flush()
-        input("\n>>> PAUSA LOGIN: quando hai completato l'accesso e sei tornato sul profilo Vinted, premi INVIO qui... ")
+        input("\n>>> PAUSA LOGIN: quando hai completato l'accesso sul profilo Vinted, premi INVIO qui... ")
+        pausa(2.5, 4.0)
 
-        time.sleep(3.0)
         for p_cand in reversed(list(ctx.pages)):
             try:
                 u_c = (p_cand.url or "").lower()
@@ -539,15 +936,15 @@ def check_login(ctx):
                 continue
 
         vai_a(page, profile_url)
-        time.sleep(3.0)
+        pausa(2.5, 4.0)
 
         while _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
-            log("Risulta ancora una schermata di accesso: completa il login su Chrome.")
+            log("Risulta ancora una schermata di accesso: completa il login nel browser.")
             sys.stdout.flush()
             input("\n>>> PAUSA LOGIN: premi INVIO solo quando vedi il profilo Vinted loggato... ")
-            time.sleep(2.5)
+            pausa(2.5, 4.0)
             vai_a(page, profile_url)
-            time.sleep(2.5)
+            pausa(2.5, 4.0)
 
     log("Sessione attiva confermata.")
     return page
@@ -557,23 +954,20 @@ def raccogli_tutti_annunci(page, wardrobe_url=None):
     target_wardrobe = (wardrobe_url or ARMADIO).strip()
     log(f"Vado al tuo armadio Vinted ({target_wardrobe}) e scorro fino in fondo...")
     vai_a(page, target_wardrobe)
-    pausa(3.5, 5.0)
+    pausa(2.8, 4.6)
 
-    try:
-        page.wait_for_load_state("domcontentloaded", timeout=15000)
-    except Exception:
-        pass
+    if _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
+        raise RuntimeError(f"Avviso login: sessione non attiva durante la scansione dell'armadio ({page.url}).")
 
     raccolti = []
     visti = set()
     stagnanti = 0
 
     while True:
-        hrefs = []
-        for _ in range(5):
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=10000)
-                hrefs = page.evaluate("""(baseUrl) => {
+        hrefs = (
+            _valuta_js_sicura(
+                page,
+                """(baseUrl) => {
                     const out = [];
                     const cleanBase = (baseUrl || "https://www.vinted.it").replace(/\\/+$/, "");
                     for (const a of document.querySelectorAll("a[href*='/items/']")) {
@@ -586,14 +980,11 @@ def raccogli_tutti_annunci(page, wardrobe_url=None):
                         out.push(full);
                     }
                     return out;
-                }""", VINTED_URL)
-                break
-            except Exception as e:
-                msg = str(e).lower()
-                if "execution context was destroyed" in msg or "navigation" in msg:
-                    time.sleep(1.5)
-                    continue
-                raise
+                }""",
+                VINTED_URL,
+            )
+            or []
+        )
 
         nuovi = 0
         for u in hrefs:
@@ -608,7 +999,7 @@ def raccogli_tutti_annunci(page, wardrobe_url=None):
         else:
             stagnanti = 0
 
-        if stagnanti >= 6:
+        if stagnanti >= 5:
             break
 
         clicco_altro = False
@@ -621,30 +1012,29 @@ def raccogli_tutti_annunci(page, wardrobe_url=None):
         ]:
             try:
                 btn = page.locator(sel_btn).first
-                if btn.is_visible(timeout=400):
+                if btn.is_visible(timeout=500):
                     _clicca_elemento(page, btn)
                     clicco_altro = True
                     break
             except Exception:
                 continue
 
-        try:
-            page.evaluate("""() => {
-                window.scrollTo(0, document.body.scrollHeight);
-                document.documentElement.scrollTop = document.documentElement.scrollHeight;
+        step_ratio = random.uniform(0.75, 0.95)
+        _valuta_js_sicura(
+            page,
+            """(ratio) => {
+                const step = Math.max(450, Math.floor(window.innerHeight * ratio));
+                window.scrollBy({ top: step, behavior: "smooth" });
                 for (const el of document.querySelectorAll("div, main, section")) {
                     const style = window.getComputedStyle(el);
                     if ((style.overflowY === "auto" || style.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 200) {
-                        el.scrollTop = el.scrollHeight;
+                        el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + step);
                     }
                 }
-            }""")
-            time.sleep(0.5)
-            page.keyboard.press("End")
-        except Exception:
-            time.sleep(1.2)
-
-        pausa(2.8, 4.0 if clicco_altro else 3.8)
+            }""",
+            step_ratio,
+        )
+        pausa(2.8, 4.2 if clicco_altro else 5.0)
 
     return raccolti
 
@@ -817,7 +1207,12 @@ def _chiudi_menu_aperto(page):
     except Exception:
         pass
     try:
-        if page.locator("[data-radix-popper-content-wrapper]:visible, [role='dialog']:visible, [role='menu']:visible, [role='listbox']:visible").first.is_visible(timeout=500):
+        if (
+            page.locator(
+                "[data-radix-popper-content-wrapper]:visible, [role='dialog']:visible, [role='menu']:visible, [role='listbox']:visible"
+            )
+            .first.is_visible(timeout=500)
+        ):
             page.keyboard.press("Escape")
             pausa(0.5, 0.9)
     except Exception:
@@ -825,7 +1220,7 @@ def _chiudi_menu_aperto(page):
 
 
 def seleziona_pacco_piccolo(page):
-    log("Imposto dimensione pacco / spedizione su 'Piccola'...")
+    log(f"Imposto dimensione pacco / spedizione su '{PACCO_FORZATO}'...")
 
     selettori_trigger = [
         SEL.get("package", ""),
@@ -851,15 +1246,16 @@ def seleziona_pacco_piccolo(page):
         except Exception:
             continue
 
+    target_pacco = (PACCO_FORZATO or "Piccola").strip()
     candidati_sel = [
-        "label:has-text('Piccola'):visible",
-        "[role='radio']:has-text('Piccola'):visible",
-        "[role='menuitemradio']:has-text('Piccola'):visible",
-        "[role='menuitem']:has-text('Piccola'):visible",
-        "[role='option']:has-text('Piccola'):visible",
-        "button:has-text('Piccola'):visible",
-        "[role='button']:has-text('Piccola'):visible",
-        ".web_ui__Cell__cell:has-text('Piccola'):visible",
+        f"label:has-text('{target_pacco}'):visible",
+        f"[role='radio']:has-text('{target_pacco}'):visible",
+        f"[role='menuitemradio']:has-text('{target_pacco}'):visible",
+        f"[role='menuitem']:has-text('{target_pacco}'):visible",
+        f"[role='option']:has-text('{target_pacco}'):visible",
+        f"button:has-text('{target_pacco}'):visible",
+        f"[role='button']:has-text('{target_pacco}'):visible",
+        f".web_ui__Cell__cell:has-text('{target_pacco}'):visible",
     ]
 
     for s in candidati_sel:
@@ -874,17 +1270,18 @@ def seleziona_pacco_piccolo(page):
                 txt = (el.inner_text(timeout=800) or "").strip()
                 righe = [r.strip() for r in txt.split("\n") if r.strip()]
                 prima = righe[0].lower() if righe else ""
-                if prima == "piccola" or prima.startswith("piccola "):
+                p_low = target_pacco.lower()
+                if prima == p_low or prima.startswith(p_low + " ") or p_low in prima:
                     _clicca_elemento(page, el)
                     _chiudi_menu_aperto(page)
-                    log("Dimensione pacco / spedizione impostata su 'Piccola'.")
+                    log(f"Dimensione pacco / spedizione impostata su '{target_pacco}'.")
                     pausa(1.0, 1.6)
                     return True
             except Exception:
                 continue
 
     _chiudi_menu_aperto(page)
-    log("Sezione o opzione 'Piccola' per il pacco non presente o non visibile: salto.")
+    log(f"Sezione o opzione '{target_pacco}' per il pacco non presente o non visibile: salto.")
     return False
 
 
@@ -1330,7 +1727,7 @@ def seleziona_categorie(page, categorie, titolo_hint=""):
             "[role='menu'] input",
             "input[type='search']",
             "input[placeholder*='Cerca']",
-            "input[placeholder*='cerca']"
+            "input[placeholder*='cerca']",
         ]:
             try:
                 loc = page.locator(s).first
@@ -1447,46 +1844,49 @@ def seleziona_categorie(page, categorie, titolo_hint=""):
 
 
 def _errori_rossi_visibili(page):
-    return page.evaluate("""() => {
-        const msgs = [];
-        const sel = [
-            "[data-testid*='error']",
-            "[class*='error']",
-            "[class*='Error']",
-            "[role='alert']",
-            ".web_ui__FormField__error",
-            ".c-input__error-message"
-        ].join(", ");
-        const errNodes = Array.from(document.querySelectorAll(sel));
-        for (const el of errNodes) {
-            const rect = el.getBoundingClientRect();
-            const cs = window.getComputedStyle(el);
-            if (rect.width <= 0 || rect.height <= 0) continue;
-            if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) continue;
-            const txt = (el.innerText || "").trim();
-            if (!txt || txt.length > 220) continue;
-            const col = (cs.color || "").replace(/\\s+/g, "");
-            const mRgb = col.match(/^rgba?\\((\\d+),(\\d+),(\\d+)/i);
-            let isRed = false;
-            if (mRgb) {
-                const r = parseInt(mRgb[1], 10);
-                const g = parseInt(mRgb[2], 10);
-                const b = parseInt(mRgb[3], 10);
-                if (r >= 150 && g <= 90 && b <= 90) isRed = true;
+    return _valuta_js_sicura(
+        page,
+        """() => {
+            const msgs = [];
+            const sel = [
+                "[data-testid*='error']",
+                "[class*='error']",
+                "[class*='Error']",
+                "[role='alert']",
+                ".web_ui__FormField__error",
+                ".c-input__error-message"
+            ].join(", ");
+            const errNodes = Array.from(document.querySelectorAll(sel));
+            for (const el of errNodes) {
+                const rect = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                if (rect.width <= 0 || rect.height <= 0) continue;
+                if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") === 0) continue;
+                const txt = (el.innerText || "").trim();
+                if (!txt || txt.length > 220) continue;
+                const col = (cs.color || "").replace(/\\s+/g, "");
+                const mRgb = col.match(/^rgba?\\((\\d+),(\\d+),(\\d+)/i);
+                let isRed = false;
+                if (mRgb) {
+                    const r = parseInt(mRgb[1], 10);
+                    const g = parseInt(mRgb[2], 10);
+                    const b = parseInt(mRgb[3], 10);
+                    if (r >= 150 && g <= 90 && b <= 90) isRed = true;
+                }
+                const hasErrWord = /errore|error|obbligator|mancant|invalid|non valid|richiest|impossibil/i.test(txt);
+                if ((isRed || hasErrWord) && !msgs.includes(txt)) {
+                    msgs.push(txt);
+                }
             }
-            const hasErrWord = /errore|error|obbligator|mancant|invalid|non valid|richiest|impossibil/i.test(txt);
-            if ((isRed || hasErrWord) && !msgs.includes(txt)) {
-                msgs.push(txt);
-            }
-        }
-        return msgs;
-    }""")
+            return msgs;
+        }""",
+    ) or []
 
 
 def _check_e_ripara_campi_obbligatori(page, dati):
     log("Eseguo check finale dei campi obbligatori prima di pubblicare...")
     det = dati.get("dettagli") or {}
-    prezzo = (dati.get("prezzo") or "").strip()
+    prezzo = (dati.get("prezzo_calcolato") or dati.get("prezzo") or "").strip()
     titolo_hint = dati.get("titolo") or ""
 
     if _campo_visibile(page, SEL["cat"], "Categoria") and not _leggi_testo_campo(page, SEL["cat"], "Categoria"):
@@ -1553,6 +1953,9 @@ def ricarica_annuncio(page, dati):
     pausa(2.5, 4.0)
     _gestisci_errore_sistema_vinted(page)
 
+    if _pagina_richiede_login(page.url) or _pagina_ha_pulsanti_login(page):
+        raise RuntimeError(f"Avviso login: reindirizzato alla pagina di login su /items/new ({page.url}).")
+
     foto_pronte = prepara_immagini_per_upload(dati.get("immagini") or [])
     if foto_pronte:
         log(f"Carico {len(foto_pronte)} foto tramite input file...")
@@ -1588,7 +1991,7 @@ def ricarica_annuncio(page, dati):
     seleziona_colore(page, det.get("color"))
     seleziona_pacco_piccolo(page)
 
-    prezzo = (dati.get("prezzo") or "").strip()
+    prezzo = (dati.get("prezzo_calcolato") or dati.get("prezzo") or "").strip()
     if prezzo:
         inp_price = page.locator("input[name='price'], input[data-testid='price-input'], #price").first
         if inp_price.is_visible(timeout=2000):
@@ -1627,67 +2030,30 @@ def ricarica_annuncio(page, dati):
     return nuovo_id, url_nuovo
 
 
-def _finestra_sinistra_args():
-    if os.name != "nt":
-        return ["--window-position=0,0", "--window-size=960,1080"]
-    try:
-        user32 = ctypes.windll.user32
-        screen_w = int(user32.GetSystemMetrics(0))
-        screen_h = int(user32.GetSystemMetrics(1))
-        if screen_w > 0 and screen_h > 0:
-            w = max(600, screen_w // 2)
-            h = max(400, screen_h)
-            return ["--window-position=0,0", f"--window-size={w},{h}"]
-    except Exception:
-        pass
-    return ["--window-position=0,0", "--window-size=960,1080"]
-
-
-def _avvia_chrome_nativo():
-    pos_args = _finestra_sinistra_args()
-    base_args = [
-        "--remote-debugging-port=9222",
-        f"--user-data-dir={PROFILO}",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ] + pos_args
-
-    comandi = [
-        ["chrome"] + base_args,
-        ["chromium"] + base_args,
-        [r"C:\Program Files\Google\Chrome\Application\chrome.exe"] + base_args,
-        [r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"] + base_args,
-        [r"C:\Program Files\Chromium\Application\chrome.exe"] + base_args,
-    ]
-    for cmd in comandi:
-        try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True
-        except Exception:
-            continue
-    return False
-
-
-def _formatta_eta_dettagliata(secondi_totali):
-    sec_tot = max(0, int(secondi_totali))
-    giorni, resto = divmod(sec_tot, 86400)
-    ore, resto = divmod(resto, 3600)
+def _formatta_eta_dettagliata(iso_str):
+    dt = datetime.fromisoformat(str(iso_str))
+    delta = max(timedelta(0), datetime.now() - dt)
+    giorni = delta.days
+    ore, resto = divmod(delta.seconds, 3600)
     minuti = resto // 60
-    return f"{giorni} giorni, {ore} ore e {minuti} minuti"
+    return giorni, ore, minuti, delta.total_seconds() / 86400.0
 
 
 def main():
     log("--- AVVIO BOT VINTED ---")
     db = carica_db()
+    browser_tipo, _ = _scegli_browser_disponibile()
+    nome_browser_ui = "Microsoft Edge" if browser_tipo == "edge" else "Google Chrome"
+    porta = _trova_porta_libera(9222)
 
-    log("Avvio Google Chrome in modalita' nativa...")
-    if not _avvia_chrome_nativo():
-        raise RuntimeError("Google Chrome non trovato. Verifica che Chrome sia installato su Windows.")
-    time.sleep(3.0)
+    log(f"Avvio {nome_browser_ui} per profilo '{PROFILO_ATTIVO}' sulla porta {porta}...")
+    if not _avvia_chrome_nativo(porta, browser_tipo):
+        raise RuntimeError(f"{nome_browser_ui} non trovato. Verifica che il browser sia installato su Windows.")
+    pausa(2.5, 4.0)
 
-    log("Collego Playwright a Chrome sulla porta 9222...")
+    log(f"Collego Playwright a {nome_browser_ui} sulla porta {porta}...")
     with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{porta}")
         ctx = browser.contexts[0] if browser.contexts else browser.new_context()
         page = check_login(ctx)
 
@@ -1696,66 +2062,86 @@ def main():
         pulisci_articoli_venduti(db, links)
 
         tot = len(links)
+        ricaricati_nel_ciclo = 0
+
         for idx, url in enumerate(links, start=1):
             item_id = get_id(url)
             log(f"Verifica {idx}/{tot}: ID {item_id} ({url})")
 
             try:
                 if item_id not in db:
-                    dati = estrai_dati(page, url, leggi_edit=True)
+                    dati = estrai_dati_base(page, url, leggi_edit=True)
                     if dati.get("venduto"):
                         continue
+                    data_reale = dati.get("data_inserimento") or ""
+                    if not data_reale:
+                        raise RuntimeError(f"Avviso data: data di caricamento reale assente per ID {item_id}.")
                     db[item_id] = {
                         "item_id": item_id,
                         "url": url,
                         "titolo": dati.get("titolo", ""),
                         "descrizione": dati.get("descrizione", ""),
-                        "prezzo": dati.get("prezzo", "2,00"),
+                        "prezzo": dati.get("prezzo", ""),
+                        "prezzo_calcolato": dati.get("prezzo_calcolato", _calcola_prezzo_profilo(dati.get("prezzo"))),
                         "categorie": dati.get("categorie", []),
                         "dettagli": dati.get("dettagli", {}),
+                        "pacco_forzato": PACCO_FORZATO,
                         "immagini": dati.get("immagini", []),
-                        "data_inserimento": dati.get("data_inserimento"),
+                        "data_inserimento": data_reale,
                     }
                     salva_db(db)
-                    pausa(1.5, 2.5)
+                    pausa(2.0, 3.8)
                     continue
 
                 record = db[item_id]
-                data_str = record.get("data_inserimento") or ""
+                data_str = (record.get("data_inserimento") or "").strip()
                 if not data_str:
-                    dati_agg = estrai_dati(page, url, leggi_edit=True)
+                    dati_agg = estrai_dati_base(page, url, leggi_edit=True)
                     if dati_agg.get("venduto"):
                         db.pop(item_id, None)
                         salva_db(db)
                         continue
-                    data_str = dati_agg.get("data_inserimento") or ""
+                    data_str = (dati_agg.get("data_inserimento") or "").strip()
                     if not data_str:
                         raise RuntimeError(f"Avviso data: data di caricamento reale assente in archivio e sulla pagina per ID {item_id}.")
                     record["data_inserimento"] = data_str
                     salva_db(db)
 
                 try:
-                    dt_ins = datetime.fromisoformat(data_str)
+                    gg, ore, min_i, eta_giorni = _formatta_eta_dettagliata(data_str)
                 except Exception as e:
                     raise RuntimeError(f"Avviso data: formato data non valido ('{data_str}') per ID {item_id}: {e}")
 
-                sec_trascorsi = max(0.0, (datetime.now() - dt_ins).total_seconds())
-                eta_giorni = sec_trascorsi / 86400.0
-                eta_testo = _formatta_eta_dettagliata(sec_trascorsi)
-                log(f"ID {item_id}: eta' stimata {eta_testo} (soglia: {GIORNI} giorni).")
+                log(
+                    f"ID {item_id}: eta' stimata {gg} giorni, {ore} ore e {min_i} minuti "
+                    f"(soglia: {GIORNI} giorni)."
+                )
 
                 if eta_giorni >= GIORNI:
-                    dati_correnti = estrai_dati(page, url, leggi_edit=not bool(record.get("dettagli")))
+                    if ricaricati_nel_ciclo >= MAX_RELIST_CICLO:
+                        log(
+                            f"[AVVISO LIMITE] Raggiunto il limite di {MAX_RELIST_CICLO} ripubblicazioni "
+                            f"per questo ciclo; fermo i relist per sicurezza anti-bot."
+                        )
+                        break
+
+                    dati_correnti = estrai_dati_base(page, url, leggi_edit=not bool(record.get("dettagli")))
                     if dati_correnti.get("venduto"):
                         db.pop(item_id, None)
                         salva_db(db)
                         continue
 
+                    prezzo_base = dati_correnti.get("prezzo") or record.get("prezzo", "")
+                    if not prezzo_base:
+                        raise RuntimeError(f"Avviso prezzo: prezzo assente per ID {item_id}; salto l'articolo.")
+                    prezzo_calc = _calcola_prezzo_profilo(prezzo_base)
+
                     dati_relist = {
                         "item_id": item_id,
                         "titolo": dati_correnti.get("titolo") or record.get("titolo", ""),
                         "descrizione": dati_correnti.get("descrizione") or record.get("descrizione", ""),
-                        "prezzo": dati_correnti.get("prezzo") or record.get("prezzo", "2,00"),
+                        "prezzo": prezzo_base,
+                        "prezzo_calcolato": prezzo_calc,
                         "categorie": dati_correnti.get("categorie") or record.get("categorie", []),
                         "dettagli": dati_correnti.get("dettagli") or record.get("dettagli", {}),
                         "immagini": dati_correnti.get("immagini") or record.get("immagini", []),
@@ -1771,22 +2157,29 @@ def main():
                         "titolo": dati_relist["titolo"],
                         "descrizione": dati_relist["descrizione"],
                         "prezzo": dati_relist["prezzo"],
+                        "prezzo_calcolato": dati_relist["prezzo_calcolato"],
                         "categorie": dati_relist["categorie"],
                         "dettagli": dati_relist["dettagli"],
+                        "pacco_forzato": PACCO_FORZATO,
                         "immagini": dati_relist["immagini"],
                         "data_inserimento": datetime.now().isoformat(),
                     }
                     salva_db(db)
+                    ricaricati_nel_ciclo += 1
                     log(f"ARTICOLO {item_id} -> {nuovo_id} RICARICATO E AGGIORNATO NEL DATABASE!")
-                    pausa(2.5, 4.0)
+                    pausa(4.5, 8.0)
                 else:
-                    pausa(1.0, 2.0)
+                    pausa(2.0, 4.0)
             except Exception as e:
                 log(f"[ERRORE ARTICOLO {item_id}] {e} -> Salto e continuo con il prossimo.")
-                pausa(1.5, 2.5)
+                pausa(2.5, 4.5)
 
         log("--- ESECUZIONE BOT VINTED COMPLETATA ---")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        log(f"[ERRORE CRITICO AVVIO/CHIUSURA] {e}")
+        sys.exit(1)

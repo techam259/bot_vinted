@@ -1,6 +1,10 @@
 {
   "dominio_vinted": "https://www.vinted.it",
   "url_armadio": "https://www.vinted.it/member/TUO_ID",
-  "giorni_attesa_relist": "INSERIRE I GIORNI DOPO I QUALI RIPUBBLICARE GLI ARTICOLI"
+  "giorni_attesa_relist": 5,
+  "max_relist_per_ciclo": 5,
+  "moltiplicatore_prezzo": 1.0,
+  "arrotonda_prezzo": false,
+  "pacco_forzato": "Piccolo",
   "cartella_dati": "dati_locali"
 }
