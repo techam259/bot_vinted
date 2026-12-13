@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableDelayedExpansion
 chcp 65001 >nul
 
 set "QUAD=%~2"
@@ -7,20 +8,17 @@ if "%QUAD%"=="" set "QUAD=TR"
 cd /d "%~dp0"
 if errorlevel 1 (
     echo [ERRORE] Cartella del bot non trovata: "%~dp0"
-    pause
-    exit /b 1
+    goto :ATTESA_CHIUSURA
 )
 
 if not exist "monitor_vinted.py" (
     echo [ERRORE] File monitor_vinted.py non trovato in: %CD%
-    pause
-    exit /b 1
+    goto :ATTESA_CHIUSURA
 )
 
 if not exist "vinted_relist.py" (
     echo [ERRORE] File vinted_relist.py non trovato in: %CD%
-    pause
-    exit /b 1
+    goto :ATTESA_CHIUSURA
 )
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
@@ -55,7 +53,7 @@ if "%HAS_EDGE%"=="1" if "%HAS_CHROME%"=="1" (
     echo   [1] Microsoft Edge
     echo   [2] Google Chrome
     set /p "SCELTA_B=Scegli browser (1 o 2, INVIO per Edge): "
-    if "%SCELTA_B%"=="2" (
+    if "!SCELTA_B!"=="2" (
         set "VINTED_BROWSER=chrome"
     ) else (
         set "VINTED_BROWSER=edge"
@@ -68,8 +66,7 @@ if "%HAS_EDGE%"=="1" if "%HAS_CHROME%"=="1" (
     echo Rilevato Google Chrome: selezionato automaticamente.
 ) else (
     echo [ERRORE] Nessun browser compatibile (Edge o Chrome) trovato su questo PC.
-    pause
-    exit /b 1
+    goto :ATTESA_CHIUSURA
 )
 
 echo.
@@ -98,11 +95,11 @@ if not "%PROFILO_ARG%"=="" (
     set "SCELTA_P=%IDX_NUOVO%"
 ) else (
     set /p "SCELTA_P=Scegli opzione (INVIO per profilo salvato [1]): "
-    if "%SCELTA_P%"=="" set "SCELTA_P=1"
+    if "!SCELTA_P!"=="" set "SCELTA_P=1"
 )
 
 if "%PROFILO%"=="" (
-    if "%SCELTA_P%"=="%IDX_NUOVO%" (
+    if "!SCELTA_P!"=="%IDX_NUOVO%" (
         set /p "NOME_NUOVO=Nome nuovo profilo (INVIO per auto con data/ora): "
         if "!NOME_NUOVO!"=="" (
             for /f "tokens=1-4 delims=/.- " %%a in ("%date%") do set "D_TAG=%%a%%b%%c"
@@ -113,7 +110,7 @@ if "%PROFILO%"=="" (
             set "PROFILO=!NOME_NUOVO!"
         )
     ) else (
-        call set "PROFILO=%%PROF_%SCELTA_P%%%"
+        call set "PROFILO=%%PROF_!SCELTA_P!%%"
         if "!PROFILO!"=="" set "PROFILO=!PROF_1!"
     )
 )
@@ -131,6 +128,12 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 powershell -NoProfile -Command "$procs = Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'profili[\\\\/]%PROFILO%' -or $_.CommandLine -match '--user-data-dir=.*%PROFILO%' -or $_.CommandLine -match '9222' }; foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
 
+:ATTESA_CHIUSURA
 echo.
-pause
-exit /b %EXIT_CODE%
+echo ===============================================================
+echo   Esecuzione terminata. Il riepilogo restera' visibile qui.
+echo   Chiudi questa finestra (X) quando hai finito di leggere.
+echo ===============================================================
+:LOOP_ATTESA
+timeout /t 3600 /nobreak >nul
+goto :LOOP_ATTESA
